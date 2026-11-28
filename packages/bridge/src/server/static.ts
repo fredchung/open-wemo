@@ -74,9 +74,20 @@ function getMimeType(filePath: string): string {
 }
 
 /**
+ * Computes a content-based ETag for a static file.
+ * Bun.hash is fast and content-derived, so the tag only changes when
+ * the bytes change; the byte length guards against hash collisions.
+ */
+function computeEtag(content: Uint8Array): string {
+  // Bun.hash returns an unsigned 64-bit value (bigint); its hex form
+  // is already non-negative, so it is safe to embed directly.
+  return `"${Bun.hash(content).toString(16)}-${content.byteLength}"`;
+}
+
+/**
  * Cache for static files (populated at startup).
  */
-const fileCache = new Map<string, { content: Uint8Array; mimeType: string }>();
+const fileCache = new Map<string, { content: Uint8Array; mimeType: string; etag: string }>();
 
 /**
  * Detects if we're running as a compiled binary.
@@ -124,7 +135,7 @@ async function loadEmbeddedFiles(): Promise<void> {
       const arrayBuffer = await file.arrayBuffer();
       const content = new Uint8Array(arrayBuffer);
       const mimeType = getMimeType(urlPath);
-      fileCache.set(urlPath, { content, mimeType });
+      fileCache.set(urlPath, { content, mimeType, etag: computeEtag(content) });
     } catch (error) {
       console.warn(`[Static] Failed to load embedded file: ${urlPath} from ${filePath}`, error);
     }
@@ -160,7 +171,11 @@ async function loadFilesystemFiles(): Promise<void> {
           const arrayBuffer = await file.arrayBuffer();
           const content = new Uint8Array(arrayBuffer);
           const mimeType = getMimeType(entry);
-          fileCache.set(`/${relativePath}`, { content, mimeType });
+          fileCache.set(`/${relativePath}`, {
+            content,
+            mimeType,
+            etag: computeEtag(content),
+          });
         } catch (error) {
           console.warn(`[Static] Failed to read file: ${relativePath}`, error);
         }
@@ -197,7 +212,9 @@ export async function initStaticFiles(): Promise<void> {
 /**
  * Gets a static file from the cache.
  */
-export function getStaticFile(path: string): { content: Uint8Array; mimeType: string } | null {
+export function getStaticFile(
+  path: string
+): { content: Uint8Array; mimeType: string; etag: string } | null {
   // Normalize path
   let normalizedPath = path;
   if (!normalizedPath.startsWith("/")) {
@@ -223,11 +240,38 @@ export function getStaticFile(path: string): { content: Uint8Array; mimeType: st
  * In development mode, files are read fresh from disk on each request.
  * In production, files are served from the pre-loaded cache.
  */
+/**
+ * Serves a static file with conditional-request support.
+ * `Cache-Control: no-cache` lets the browser reuse its copy only after
+ * revalidating; a matching If-None-Match answers 304 with no body.
+ */
+function serveStaticFile(
+  req: { header: (name: string) => string | undefined },
+  file: { content: Uint8Array; mimeType: string; etag: string }
+): Response {
+  const headers: Record<string, string> = {
+    "Content-Type": file.mimeType,
+    "Cache-Control": "no-cache",
+    ETag: file.etag,
+  };
+  const ifNoneMatch = req.header("If-None-Match");
+  if (ifNoneMatch) {
+    const candidates = ifNoneMatch.split(",").map((tag) => tag.trim());
+    if (candidates.includes("*") || candidates.includes(file.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+  }
+  return new Response(file.content, { headers });
+}
+
 export function staticFileMiddleware() {
   const isDev = !isCompiledBinary();
   const webDir = isDev ? getWebDir() : "";
 
-  return async (c: { req: { path: string } }, next: () => Promise<void>) => {
+  return async (
+    c: { req: { path: string; header: (name: string) => string | undefined } },
+    next: () => Promise<void>
+  ) => {
     const path = c.req.path;
 
     // Skip API routes
@@ -244,32 +288,25 @@ export function staticFileMiddleware() {
     if (isDev) {
       const file = await getStaticFileFresh(webDir, path);
       if (file) {
-        let content: Uint8Array | string = file.content;
+        let content: Uint8Array = file.content;
         if (file.mimeType.startsWith("text/html")) {
           const html = new TextDecoder().decode(file.content);
           content = new TextEncoder().encode(
             html.replace("<head>", "<head><script>window.__DEV__=true</script>")
           );
         }
-        return new Response(content, {
-          headers: {
-            "Content-Type": file.mimeType,
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            Pragma: "no-cache",
-            Expires: "0",
-          },
+        // The ETag covers the final bytes, after the dev-mode injection.
+        return serveStaticFile(c.req, {
+          content,
+          mimeType: file.mimeType,
+          etag: computeEtag(content),
         });
       }
     } else {
       // Production: serve from pre-loaded cache
       const file = getStaticFile(path);
       if (file) {
-        return new Response(file.content, {
-          headers: {
-            "Content-Type": file.mimeType,
-            "Cache-Control": "public, max-age=3600",
-          },
-        });
+        return serveStaticFile(c.req, file);
       }
     }
 
